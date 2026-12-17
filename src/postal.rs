@@ -36,9 +36,20 @@ pub struct Server {
     pub mode: String,
 }
 
+/// Who owns a Postal domain. Postal attaches a domain either to one server or
+/// to a whole organization, where every server of that organization may send
+/// from it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DomainOwner {
+    Server(i64),
+    Organization(i64),
+    /// The row names no owner this tool can place; `owner_type` as stored.
+    Unknown(String),
+}
+
 #[derive(Debug, Clone)]
 pub struct Domain {
-    pub server_id: i64,
+    pub owner: DomainOwner,
     pub name: String,
     pub dkim_private_key: Option<String>,
     pub verified: bool,
@@ -179,8 +190,7 @@ impl Postal {
 
     async fn domains(&self) -> Result<Vec<Domain>> {
         // A Postal domain belongs to a server directly (server_id) or through
-        // the polymorphic owner (owner_type='Server'). Organization-owned
-        // domains have no single server and are reported by the caller.
+        // the polymorphic owner (owner_type 'Server' or 'Organization').
         let rows = sqlx::query(
             "SELECT name, dkim_private_key, owner_type, \
                     CAST(owner_id AS SIGNED) AS owner_id, \
@@ -193,26 +203,19 @@ impl Postal {
         .context("reading domains")?;
         Ok(rows
             .into_iter()
-            .filter_map(|r| {
+            .map(|r| {
                 let owner_type = r.get::<Option<String>, _>("owner_type").unwrap_or_default();
-                let owner_id = r.get::<Option<i64>, _>("owner_id");
-                let server_id = r.get::<Option<i64>, _>("server_id");
-                let effective = if owner_type == "Server" {
-                    owner_id.or(server_id)
-                } else if owner_type.is_empty() {
-                    server_id
-                } else {
-                    // Organization-owned or other: skip, no single server.
-                    None
-                }?;
-                Some(Domain {
-                    server_id: effective,
+                Domain {
+                    owner: resolve_owner(
+                        &owner_type,
+                        r.get::<Option<i64>, _>("owner_id"),
+                        r.get::<Option<i64>, _>("server_id"),
+                    ),
                     name: r.get::<Option<String>, _>("name").unwrap_or_default(),
                     dkim_private_key: r.get::<Option<String>, _>("dkim_private_key"),
                     verified: r.get::<i64, _>("verified") != 0,
-                })
+                }
             })
-            .filter(|d| !d.name.is_empty())
             .collect())
     }
 
@@ -373,5 +376,267 @@ impl Postal {
                 })
             })
             .collect())
+    }
+}
+
+/// Decide who owns a Postal `domains` row from its polymorphic owner columns
+/// and the older `server_id` column.
+pub fn resolve_owner(
+    owner_type: &str,
+    owner_id: Option<i64>,
+    server_id: Option<i64>,
+) -> DomainOwner {
+    match owner_type {
+        "Server" => owner_id
+            .or(server_id)
+            .map(DomainOwner::Server)
+            .unwrap_or_else(|| DomainOwner::Unknown("server owner without an id".into())),
+        "Organization" => owner_id
+            .map(DomainOwner::Organization)
+            .unwrap_or_else(|| DomainOwner::Unknown("organization owner without an id".into())),
+        "" => server_id
+            .map(DomainOwner::Server)
+            .unwrap_or_else(|| DomainOwner::Unknown("no owner".into())),
+        other => DomainOwner::Unknown(format!("owner type {other:?}")),
+    }
+}
+
+/// Where each Postal domain goes in Camelmailer.
+///
+/// Camelmailer attaches every domain to one server. A Postal server-owned
+/// domain goes to its server. A Postal organization-owned domain is created
+/// on each of that organization's servers, with the same DKIM key.
+#[derive(Debug, Default)]
+pub struct DomainPlan<'a> {
+    /// Postal server id -> the domains to create on it. Its own domains come
+    /// first, then the organization-wide ones.
+    pub per_server: HashMap<i64, Vec<&'a Domain>>,
+    /// Postal server id -> organization-wide domains left off that server
+    /// because the server has its own domain with the same name. Postal gives
+    /// the server's own domain precedence too.
+    pub shadowed: HashMap<i64, Vec<&'a Domain>>,
+    /// Domains that cannot be placed on any server, with the reason.
+    pub not_migrated: Vec<(&'a Domain, String)>,
+    /// Number of organization-owned domains found.
+    pub org_wide: usize,
+}
+
+impl DomainPlan<'_> {
+    /// How many domains will be created across all servers.
+    pub fn creates(&self) -> usize {
+        self.per_server.values().map(Vec::len).sum()
+    }
+}
+
+pub fn plan_domains<'a>(orgs: &[Org], servers: &[Server], domains: &'a [Domain]) -> DomainPlan<'a> {
+    let mut plan = DomainPlan::default();
+    let known_server = |id: i64| servers.iter().any(|s| s.id == id);
+
+    // Server-owned first, so the shadowing check below sees them all.
+    for d in domains {
+        if d.name.is_empty() {
+            plan.not_migrated.push((d, "the domain has no name".into()));
+            continue;
+        }
+        match &d.owner {
+            DomainOwner::Server(id) if known_server(*id) => {
+                plan.per_server.entry(*id).or_default().push(d);
+            }
+            DomainOwner::Server(id) => plan
+                .not_migrated
+                .push((d, format!("its Postal server (id {id}) no longer exists"))),
+            DomainOwner::Organization(_) => {}
+            DomainOwner::Unknown(why) => plan
+                .not_migrated
+                .push((d, format!("it has an unsupported owner ({why})"))),
+        }
+    }
+
+    for d in domains {
+        let DomainOwner::Organization(org_id) = d.owner else {
+            continue;
+        };
+        if d.name.is_empty() {
+            continue;
+        }
+        plan.org_wide += 1;
+        let org_servers: Vec<&Server> = servers.iter().filter(|s| s.org_id == org_id).collect();
+        if org_servers.is_empty() {
+            let reason = match orgs.iter().find(|o| o.id == org_id) {
+                Some(org) => format!(
+                    "organization-wide domain, and organization {:?} has no servers to create it on",
+                    org.name
+                ),
+                None => format!(
+                    "organization-wide domain, and its Postal organization (id {org_id}) no longer exists"
+                ),
+            };
+            plan.not_migrated.push((d, reason));
+            continue;
+        }
+        for s in org_servers {
+            let own = plan.per_server.entry(s.id).or_default();
+            let clash = own.iter().any(|o| {
+                matches!(o.owner, DomainOwner::Server(_)) && o.name.eq_ignore_ascii_case(&d.name)
+            });
+            if clash {
+                plan.shadowed.entry(s.id).or_default().push(d);
+            } else {
+                own.push(d);
+            }
+        }
+    }
+    plan
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn org(id: i64, name: &str) -> Org {
+        Org {
+            id,
+            name: name.into(),
+            permalink: name.to_lowercase(),
+        }
+    }
+
+    fn server(id: i64, org_id: i64) -> Server {
+        Server {
+            id,
+            org_id,
+            name: format!("Server {id}"),
+            permalink: format!("server-{id}"),
+            mode: "Live".into(),
+        }
+    }
+
+    fn domain(owner: DomainOwner, name: &str) -> Domain {
+        Domain {
+            owner,
+            name: name.into(),
+            dkim_private_key: Some("KEY".into()),
+            verified: true,
+        }
+    }
+
+    fn names(plan: &DomainPlan, server_id: i64) -> Vec<String> {
+        plan.per_server
+            .get(&server_id)
+            .map(|v| v.iter().map(|d| d.name.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn resolves_server_owner() {
+        assert_eq!(
+            resolve_owner("Server", Some(7), None),
+            DomainOwner::Server(7)
+        );
+        // owner_id wins over the older server_id column.
+        assert_eq!(
+            resolve_owner("Server", Some(7), Some(3)),
+            DomainOwner::Server(7)
+        );
+        assert_eq!(
+            resolve_owner("Server", None, Some(3)),
+            DomainOwner::Server(3)
+        );
+    }
+
+    #[test]
+    fn resolves_legacy_rows_by_server_id() {
+        assert_eq!(resolve_owner("", None, Some(3)), DomainOwner::Server(3));
+        assert!(matches!(
+            resolve_owner("", None, None),
+            DomainOwner::Unknown(_)
+        ));
+    }
+
+    #[test]
+    fn resolves_organization_owner() {
+        assert_eq!(
+            resolve_owner("Organization", Some(2), None),
+            DomainOwner::Organization(2)
+        );
+        // server_id is not an organization id.
+        assert!(matches!(
+            resolve_owner("Organization", None, Some(3)),
+            DomainOwner::Unknown(_)
+        ));
+    }
+
+    #[test]
+    fn unknown_owner_type_is_kept_for_reporting() {
+        assert_eq!(
+            resolve_owner("User", Some(1), None),
+            DomainOwner::Unknown("owner type \"User\"".into())
+        );
+    }
+
+    #[test]
+    fn organization_domain_goes_on_every_server_of_its_org() {
+        let orgs = [org(1, "Acme"), org(2, "Other")];
+        let servers = [server(10, 1), server(11, 1), server(20, 2)];
+        let domains = [
+            domain(DomainOwner::Server(10), "own.example"),
+            domain(DomainOwner::Organization(1), "acme.example"),
+        ];
+        let plan = plan_domains(&orgs, &servers, &domains);
+        assert_eq!(names(&plan, 10), ["own.example", "acme.example"]);
+        assert_eq!(names(&plan, 11), ["acme.example"]);
+        assert!(names(&plan, 20).is_empty());
+        assert_eq!(plan.org_wide, 1);
+        assert_eq!(plan.creates(), 3);
+        assert!(plan.not_migrated.is_empty());
+        // The DKIM key travels with every copy.
+        assert!(plan.per_server[&11][0].dkim_private_key.is_some());
+    }
+
+    #[test]
+    fn organization_without_servers_is_reported() {
+        let orgs = [org(1, "Acme"), org(2, "Empty")];
+        let servers = [server(10, 1)];
+        let domains = [
+            domain(DomainOwner::Organization(2), "empty.example"),
+            domain(DomainOwner::Organization(9), "gone.example"),
+        ];
+        let plan = plan_domains(&orgs, &servers, &domains);
+        assert_eq!(plan.creates(), 0);
+        assert_eq!(plan.not_migrated.len(), 2);
+        assert!(plan.not_migrated[0].1.contains("\"Empty\" has no servers"));
+        assert!(plan.not_migrated[1].1.contains("no longer exists"));
+    }
+
+    #[test]
+    fn server_domain_takes_precedence_over_org_domain_of_same_name() {
+        let orgs = [org(1, "Acme")];
+        let servers = [server(10, 1), server(11, 1)];
+        let domains = [
+            domain(DomainOwner::Organization(1), "shared.example"),
+            domain(DomainOwner::Server(10), "Shared.example"),
+        ];
+        let plan = plan_domains(&orgs, &servers, &domains);
+        assert_eq!(names(&plan, 10), ["Shared.example"]);
+        assert_eq!(names(&plan, 11), ["shared.example"]);
+        assert_eq!(plan.shadowed[&10].len(), 1);
+    }
+
+    #[test]
+    fn unplaceable_domains_are_reported() {
+        let orgs = [org(1, "Acme")];
+        let servers = [server(10, 1)];
+        let domains = [
+            domain(DomainOwner::Server(99), "deleted-server.example"),
+            domain(DomainOwner::Unknown("no owner".into()), "orphan.example"),
+            domain(DomainOwner::Server(10), ""),
+        ];
+        let plan = plan_domains(&orgs, &servers, &domains);
+        assert_eq!(plan.creates(), 0);
+        let reasons: Vec<&str> = plan.not_migrated.iter().map(|(_, r)| r.as_str()).collect();
+        assert_eq!(reasons.len(), 3);
+        assert!(reasons[0].contains("id 99"));
+        assert!(reasons[1].contains("unsupported owner (no owner)"));
+        assert!(reasons[2].contains("no name"));
     }
 }

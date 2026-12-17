@@ -34,7 +34,7 @@ One target URL decides where it writes:
 | --- | --- | --- |
 | Organizations | Organizations | Recreated on self-hosted; on the cloud you pick one existing org |
 | Mail servers | Servers | Name, permalink and mode (Live / Development) |
-| Domains | Domains | **DKIM private key imported unchanged**; verified state carried over on self-hosted |
+| Domains | Domains | **DKIM private key imported unchanged**; verified state carried over on self-hosted. Organization-wide domains are created on each server of their organization (see below) |
 | API and SMTP credentials | Credentials | **Key value preserved**, so existing senders keep working |
 | Webhooks | Webhooks | URL, signing, and the events Camelmailer supports |
 | Routes to HTTP endpoints | Routes | Endpoint URL and the accept / hold / bounce / reject modes |
@@ -43,6 +43,37 @@ One target URL decides where it writes:
 
 Routes that forward to an SMTP or address endpoint are reported and skipped,
 since Camelmailer has no equivalent for those.
+
+Anything the tool cannot carry over is listed in the plan and again in the
+run output, with the reason. Credentials, webhooks and routes that still
+point at a deleted Postal server are counted in a note and left out.
+
+### Organization-wide domains
+
+Postal lets you add a domain to a whole organization instead of a single
+server, and every server of that organization can then send from it. In
+Camelmailer every domain belongs to one server. The tool therefore creates an
+organization-wide domain on each migrated server of its organization, with the
+same DKIM private key on every copy, so the existing DKIM DNS record keeps
+validating for all of them. The verified state carries over the same way as
+for server domains.
+
+The plan shows these domains separately, for example:
+
+```
+  domains       : 12 (3 organization-wide, created on each of the organization's servers: 18 domains in Camelmailer)
+```
+
+A few cases are handled explicitly:
+
+- If a server already has its own domain with the same name, that server
+  keeps its own domain and the organization-wide copy is left off it. Postal
+  gives the server's own domain precedence in the same way.
+- With `--server`, the organization-wide domains of that server's
+  organization are created on that one server.
+- If the organization has no servers to migrate, the domain is listed under
+  "Domains that will NOT be migrated" with the reason. Add a server to the
+  organization in Postal, or create the domain by hand after the migration.
 
 ### Message history
 
@@ -250,7 +281,8 @@ created. The tool only ever creates; it never deletes or overwrites.
 Postal keeps its configuration in one `postal` database. There is no export
 API that covers domains, DKIM keys, credentials, webhooks and routes, so the
 tool reads those tables directly (read-only). The database user needs `SELECT`
-on the `postal` database. Message data is never read.
+on the `postal` database. Message data is read only with `--history`, from the
+per-server message databases.
 
 ## License
 
