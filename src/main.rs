@@ -30,7 +30,7 @@ use anyhow::{bail, Context, Result};
 use clap::Parser;
 
 use history::BodyMode;
-use postal::{Postal, Snapshot};
+use postal::{plan_domains, DomainOwner, DomainPlan, Postal, Snapshot};
 use sources::{ApiClient, ApiSnapshot, SourceKind};
 use target::{field, ApiErr, Mode, Target};
 
@@ -234,8 +234,13 @@ async fn main() -> Result<()> {
     println!("Reading Postal database ...");
     let postal = Postal::connect(postal_db).await?;
     let mut snap = postal.read().await?;
-    filter_snapshot(&mut snap, cli.server.as_deref());
-    print_plan(&snap, &cli);
+    let notes = filter_snapshot(&mut snap, cli.server.as_deref());
+    if let Some(permalink) = cli.server.as_deref() {
+        if snap.servers.is_empty() {
+            bail!("--server {permalink:?}: Postal has no server with that permalink");
+        }
+    }
+    print_plan(&snap, &cli, &notes);
 
     if cli.dry_run {
         println!("\nDry run: nothing was written.");
@@ -255,32 +260,75 @@ async fn main() -> Result<()> {
     run(&target, &snap, &cli).await
 }
 
-/// Keep only the requested server (and its org) when --server is given.
-fn filter_snapshot(snap: &mut Snapshot, only_server: Option<&str>) {
-    let Some(permalink) = only_server else { return };
-    let keep: Vec<i64> = snap
-        .servers
-        .iter()
-        .filter(|s| s.permalink == permalink)
-        .map(|s| s.id)
+/// Drop rows that belong to a deleted Postal server, then keep only the
+/// requested server (and its organization-wide domains) when --server is
+/// given. Returns a note for each kind of row left out for the first reason,
+/// so nothing disappears without being reported.
+fn filter_snapshot(snap: &mut Snapshot, only_server: Option<&str>) -> Vec<String> {
+    let live: Vec<i64> = snap.servers.iter().map(|s| s.id).collect();
+    let mut orphans = Vec::new();
+    let before = snap.credentials.len();
+    snap.credentials.retain(|c| live.contains(&c.server_id));
+    orphans.push((before - snap.credentials.len(), "credential"));
+    let before = snap.webhooks.len();
+    snap.webhooks.retain(|w| live.contains(&w.server_id));
+    orphans.push((before - snap.webhooks.len(), "webhook"));
+    let before = snap.routes.len();
+    snap.routes.retain(|r| live.contains(&r.server_id));
+    orphans.push((before - snap.routes.len(), "route"));
+    let notes = orphans
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| {
+            let plural = if n == 1 { "" } else { "s" };
+            format!("{n} {what}{plural} of deleted Postal servers left out")
+        })
         .collect();
-    snap.servers.retain(|s| keep.contains(&s.id));
-    snap.domains.retain(|d| keep.contains(&d.server_id));
+
+    let Some(permalink) = only_server else {
+        return notes;
+    };
+    snap.servers.retain(|s| s.permalink == permalink);
+    let keep: Vec<i64> = snap.servers.iter().map(|s| s.id).collect();
+    let keep_orgs: Vec<i64> = snap.servers.iter().map(|s| s.org_id).collect();
+    snap.domains.retain(|d| match d.owner {
+        DomainOwner::Server(id) => keep.contains(&id),
+        DomainOwner::Organization(id) => keep_orgs.contains(&id),
+        DomainOwner::Unknown(_) => false,
+    });
     snap.credentials.retain(|c| keep.contains(&c.server_id));
     snap.webhooks.retain(|w| keep.contains(&w.server_id));
     snap.routes.retain(|r| keep.contains(&r.server_id));
+    notes
 }
 
-fn print_plan(snap: &Snapshot, cli: &Cli) {
+fn print_plan(snap: &Snapshot, cli: &Cli, notes: &[String]) {
+    let plan = plan_domains(&snap.orgs, &snap.servers, &snap.domains);
     println!("\nFound in Postal:");
     println!("  organizations : {}", snap.orgs.len());
     println!("  servers       : {}", snap.servers.len());
-    println!("  domains       : {}", snap.domains.len());
+    if plan.org_wide > 0 {
+        println!(
+            "  domains       : {} ({} organization-wide, created on each of the organization's \
+             servers: {} domains in Camelmailer)",
+            snap.domains.len(),
+            plan.org_wide,
+            plan.creates()
+        );
+    } else {
+        println!("  domains       : {}", snap.domains.len());
+    }
     println!("  credentials   : {}", snap.credentials.len());
     println!("  webhooks      : {}", snap.webhooks.len());
     println!("  routes        : {}", snap.routes.len());
     if cli.mode.as_deref() != Some("cloud") && cli.org.is_none() {
         println!("  ip pools      : {}", snap.ip_pools.len());
+    }
+    for note in notes {
+        println!("  note: {note}");
+    }
+    if !cli.skipped("domains") {
+        print_domain_exceptions(snap, &plan);
     }
     let with_dkim = snap
         .domains
@@ -308,6 +356,35 @@ fn print_plan(snap: &Snapshot, cli: &Cli) {
     }
 }
 
+/// List the domains that will not be created as found in Postal: the ones
+/// that cannot be placed at all, and organization-wide copies left off a
+/// server that has its own domain of the same name.
+fn print_domain_exceptions(snap: &Snapshot, plan: &DomainPlan) {
+    if !plan.not_migrated.is_empty() {
+        println!(
+            "\nDomains that will NOT be migrated ({}):",
+            plan.not_migrated.len()
+        );
+        for (d, reason) in &plan.not_migrated {
+            let name = if d.name.is_empty() {
+                "(unnamed)"
+            } else {
+                &d.name
+            };
+            println!("  {name}: {reason}");
+        }
+    }
+    for server in &snap.servers {
+        for d in plan.shadowed.get(&server.id).into_iter().flatten() {
+            println!(
+                "  note: server {} has its own domain {}; the organization-wide copy is left off \
+                 that server",
+                server.permalink, d.name
+            );
+        }
+    }
+}
+
 fn confirm(target: &Target, cli: &Cli) -> Result<bool> {
     let where_to = match target.mode {
         Mode::Cloud => format!(
@@ -330,6 +407,7 @@ fn confirm(target: &Target, cli: &Cli) -> Result<bool> {
 
 async fn run(target: &Target, snap: &Snapshot, cli: &Cli) -> Result<()> {
     let mut stats = Stats::default();
+    let domain_plan = plan_domains(&snap.orgs, &snap.servers, &snap.domains);
 
     // Group children by their Postal server id for quick lookup.
     let orgs_by_id: HashMap<i64, &postal::Org> = snap.orgs.iter().map(|o| (o.id, o)).collect();
@@ -394,7 +472,7 @@ async fn run(target: &Target, snap: &Snapshot, cli: &Cli) -> Result<()> {
         }
 
         if !cli.skipped("domains") {
-            migrate_domains(target, snap, cli, &mut stats, server, &org).await?;
+            migrate_domains(target, &domain_plan, cli, &mut stats, server, &org).await?;
         }
         if !cli.skipped("credentials") {
             migrate_credentials(target, snap, &mut stats, server, &org).await?;
@@ -420,6 +498,18 @@ async fn run(target: &Target, snap: &Snapshot, cli: &Cli) -> Result<()> {
         );
     }
 
+    if !cli.skipped("domains") && !domain_plan.not_migrated.is_empty() {
+        println!("\nDomains not migrated");
+        for (d, reason) in &domain_plan.not_migrated {
+            let name = if d.name.is_empty() {
+                "(unnamed)"
+            } else {
+                &d.name
+            };
+            stats.note_skip(&format!("domain {name}"), reason);
+        }
+    }
+
     println!(
         "\nDone. {} created, {} skipped, {} failed.",
         stats.created, stats.skipped, stats.failed
@@ -434,13 +524,23 @@ async fn run(target: &Target, snap: &Snapshot, cli: &Cli) -> Result<()> {
 
 async fn migrate_domains(
     target: &Target,
-    snap: &Snapshot,
+    plan: &DomainPlan<'_>,
     cli: &Cli,
     stats: &mut Stats,
     server: &postal::Server,
     org: &str,
 ) -> Result<()> {
-    for d in snap.domains.iter().filter(|d| d.server_id == server.id) {
+    for d in plan.shadowed.get(&server.id).into_iter().flatten() {
+        stats.note_skip(
+            &format!("organization-wide domain {}", d.name),
+            "this server has its own domain of that name, which takes precedence as in Postal",
+        );
+    }
+    for d in plan.per_server.get(&server.id).into_iter().flatten() {
+        let label = match d.owner {
+            DomainOwner::Organization(_) => format!("domain {} (organization-wide)", d.name),
+            _ => format!("domain {}", d.name),
+        };
         let dkim = if cli.no_dkim {
             None
         } else {
@@ -450,7 +550,7 @@ async fn migrate_domains(
             target
                 .create_domain(org, &server.permalink, &d.name, dkim)
                 .await,
-            &format!("domain {}", d.name),
+            &label,
         )?;
         // Carry the verified state over so the domain is ready to send. Only
         // the self-hosted admin key may force-verify; on the cloud the domain
@@ -1032,4 +1132,124 @@ async fn migrate_api_history(
     stats.failed += failed as u32;
     println!("  history: {imported} imported, {failed} failed ({total} total)");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use postal::{Credential, Domain, Org, Route, Server, Webhook};
+
+    fn snapshot() -> Snapshot {
+        let server = |id, org_id, permalink: &str| Server {
+            id,
+            org_id,
+            name: permalink.into(),
+            permalink: permalink.into(),
+            mode: "Live".into(),
+        };
+        let domain = |owner, name: &str| Domain {
+            owner,
+            name: name.into(),
+            dkim_private_key: None,
+            verified: false,
+        };
+        let credential = |server_id| Credential {
+            server_id,
+            name: String::new(),
+            kind: "API".into(),
+            key: "k".into(),
+        };
+        Snapshot {
+            orgs: vec![
+                Org {
+                    id: 1,
+                    name: "Acme".into(),
+                    permalink: "acme".into(),
+                },
+                Org {
+                    id: 2,
+                    name: "Other".into(),
+                    permalink: "other".into(),
+                },
+            ],
+            servers: vec![
+                server(10, 1, "main"),
+                server(11, 1, "news"),
+                server(20, 2, "x"),
+            ],
+            domains: vec![
+                domain(DomainOwner::Server(10), "main.example"),
+                domain(DomainOwner::Server(11), "news.example"),
+                domain(DomainOwner::Organization(1), "acme.example"),
+                domain(DomainOwner::Organization(2), "other.example"),
+                domain(DomainOwner::Unknown("no owner".into()), "loose.example"),
+            ],
+            credentials: vec![credential(10), credential(11), credential(99)],
+            webhooks: vec![Webhook {
+                server_id: 99,
+                name: String::new(),
+                url: "https://hook.example".into(),
+                all_events: true,
+                sign: true,
+                enabled: true,
+                events: vec![],
+            }],
+            routes: vec![Route {
+                server_id: 10,
+                name: "r".into(),
+                domain: None,
+                mode: "Accept".into(),
+                endpoint_type: None,
+                endpoint_id: None,
+            }],
+            http_endpoints: HashMap::new(),
+            ip_pools: vec![],
+            ip_addresses: vec![],
+        }
+    }
+
+    #[test]
+    fn rows_of_deleted_servers_are_reported() {
+        let mut snap = snapshot();
+        let notes = filter_snapshot(&mut snap, None);
+        assert_eq!(
+            notes,
+            [
+                "1 credential of deleted Postal servers left out",
+                "1 webhook of deleted Postal servers left out",
+            ]
+        );
+        assert_eq!(snap.credentials.len(), 2);
+        assert!(snap.webhooks.is_empty());
+        assert_eq!(snap.routes.len(), 1);
+        // Domains stay; the domain plan reports the ones it cannot place.
+        assert_eq!(snap.domains.len(), 5);
+    }
+
+    #[test]
+    fn server_filter_keeps_its_organization_domains() {
+        let mut snap = snapshot();
+        filter_snapshot(&mut snap, Some("news"));
+        assert_eq!(snap.servers.len(), 1);
+        let names: Vec<&str> = snap.domains.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["news.example", "acme.example"]);
+        assert_eq!(snap.credentials.len(), 1);
+        assert!(snap.routes.is_empty());
+
+        let plan = plan_domains(&snap.orgs, &snap.servers, &snap.domains);
+        assert_eq!(plan.creates(), 2);
+        assert!(plan.not_migrated.is_empty());
+    }
+
+    #[test]
+    fn full_snapshot_domain_plan() {
+        let mut snap = snapshot();
+        filter_snapshot(&mut snap, None);
+        let plan = plan_domains(&snap.orgs, &snap.servers, &snap.domains);
+        assert_eq!(plan.org_wide, 2);
+        // 2 server domains + acme on 2 servers + other on 1 server.
+        assert_eq!(plan.creates(), 5);
+        assert_eq!(plan.not_migrated.len(), 1);
+        assert_eq!(plan.not_migrated[0].0.name, "loose.example");
+    }
 }
